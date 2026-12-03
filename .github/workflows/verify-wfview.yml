@@ -25,12 +25,19 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
-          if (!$winget -or [version]((& $winget --version).TrimStart('v')) -lt [version]'1.28') {
-            Install-PackageProvider -Name NuGet -Force | Out-Null
-            Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Force -Repository PSGallery
-            Repair-WinGetPackageManager -AllUsers -Latest
+          $release = 'https://github.com/microsoft/winget-cli/releases/download/v1.29.380'
+          $bundle = "$env:RUNNER_TEMP\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
+          $zip = "$env:RUNNER_TEMP\DesktopAppInstaller_Dependencies.zip"
+          foreach ($file in @($bundle,$zip)) {
+            Invoke-WebRequest "$release/$(Split-Path $file -Leaf)" -UseBasicParsing -OutFile $file
           }
+          if ((Get-FileHash $bundle).Hash -ne '65dea9c01ce08ee7b763366b27c0e651f97db857c11ca9b9c301826c10092f2e') { throw 'Bundle digest mismatch' }
+          if ((Get-FileHash $zip).Hash -ne 'ba875afe9d190f61218985ac0292a99d1db710bf93e13c68944ca9d89f0d82d1') { throw 'Dependency digest mismatch' }
+          $depDir = Join-Path $env:RUNNER_TEMP 'winget-deps'
+          Expand-Archive $zip $depDir
+          $deps = Get-ChildItem "$depDir\x64" -File -Recurse | Where-Object Extension -In '.msix','.appx'
+          if (!$deps) { throw 'Missing WinGet client dependencies' }
+          Add-AppxPackage -Path $bundle -DependencyPath $deps.FullName -ForceApplicationShutdown
           $winget = Join-Path (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation 'winget.exe'
           & $winget --version
           $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\wfview-manifest"
