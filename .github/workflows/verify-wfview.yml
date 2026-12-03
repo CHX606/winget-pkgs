@@ -6,8 +6,8 @@ on:
 permissions: {}
 jobs:
   install:
-    runs-on: windows-2022
-    timeout-minutes: 10
+    runs-on: windows-2025
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -20,31 +20,34 @@ jobs:
       ARCH: ${{ matrix.arch }}
       EXPECTED_HASH: ${{ matrix.sha256 }}
     steps:
-      - name: Test release asset with manifest switches
-        shell: pwsh
+      - name: Install through WinGet using the submitted manifest
+        shell: powershell
         run: |
-          $asset = "wfview-windows-$env:ARCH-setup.exe"
-          $exe = Join-Path $env:RUNNER_TEMP $asset
-          Invoke-WebRequest "https://github.com/wf-group/wfview/releases/download/v3.0/$asset" -OutFile $exe
-          if ((Get-FileHash $exe).Hash -ne $env:EXPECTED_HASH) { throw 'Release hash mismatch' }
-          $vc = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
-          foreach ($arch in 'x64','x86') {
-            Get-ItemProperty "$vc\$arch" -ErrorAction SilentlyContinue | Select-Object Version,Installed,Bld | Format-List
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+          if (!$winget -or [version]((& $winget --version).TrimStart('v')) -lt [version]'1.28') {
+            Install-PackageProvider -Name NuGet -Force | Out-Null
+            Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Force -Repository PSGallery
+            Repair-WinGetPackageManager -AllUsers -Latest
           }
-          $prefix = Join-Path $env:RUNNER_TEMP "wfview-install"
-          $arguments = 'install --accept-messages --accept-licenses --confirm-command AllUsers=true'
-          $process = Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList $arguments -PassThru -RedirectStandardOutput "$prefix.out" -RedirectStandardError "$prefix.err"
-          $complete = $process.WaitForExit(200000)
-          Get-Content "$prefix.out","$prefix.err" -Tail 60 -ErrorAction SilentlyContinue
-          if (!$complete) {
-            Get-Process | Where-Object ProcessName -Match 'wfview|vc_redist' | Select-Object ProcessName,MainWindowTitle
-            throw 'Installer did not exit within 200 seconds'
+          $winget = Join-Path (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation 'winget.exe'
+          & $winget --version
+          $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\wfview-manifest"
+          $base = 'https://raw.githubusercontent.com/CHX606/winget-pkgs/e180386f1f7cc653564be70c5efaab68e9ed25ff/manifests/w/Wfview/Wfview/3.0'
+          foreach ($name in 'Wfview.Wfview.yaml','Wfview.Wfview.installer.yaml','Wfview.Wfview.locale.en-US.yaml') {
+            Invoke-WebRequest "$base/$name" -UseBasicParsing -OutFile (Join-Path $folder $name)
           }
-          Write-Output "Installer exit code $($process.ExitCode)"
-          if ($process.ExitCode -ne 0) { throw 'Installer returned a failure' }
-          $paths = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')
-          $entries = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object DisplayName -Like '*wfview*'
-          $entries | Select-Object DisplayName,DisplayVersion,InstallLocation,PSPath | Format-List
-          if (!$entries) { throw 'No wfview uninstall registration' }
-          $bins = @("$env:ProgramFiles\wfview\wfview.exe","${env:ProgramFiles(x86)}\wfview\wfview.exe")
-          if (!($bins | Where-Object { Test-Path -LiteralPath $_ })) { throw 'No installed wfview executable' }
+          & $winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE -ne 0) { throw 'Local manifests could not be enabled' }
+          & $winget validate --manifest $folder.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Manifest failed validation' }
+          & $winget install --manifest $folder.FullName --architecture $env:ARCH --scope machine --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --dependency-source winget
+          $result = $LASTEXITCODE
+          Write-Output "WinGet install exit code $result"
+          if ($result -ne 0) { throw 'WinGet installation failed' }
+          $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $entry = Get-ItemProperty $roots -ErrorAction SilentlyContinue | Where-Object DisplayName -eq "wfview ($env:ARCH)"
+          $entry | Select-Object DisplayName,DisplayVersion,InstallLocation | Format-List
+          if ($entry.DisplayVersion -ne '3.0') { throw 'Unexpected product registration' }
+          if (!(Test-Path (Join-Path $entry.InstallLocation 'wfview.exe'))) { throw 'Missing executable' }
