@@ -51,8 +51,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Local manifests could not be enabled' }
           & $winget validate --manifest $folder.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Manifest failed validation' }
-          & $winget install --manifest $folder.FullName --architecture $env:ARCH --scope machine --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --dependency-source winget
-          $result = $LASTEXITCODE
+          $opts = 'install --manifest "' + $folder.FullName + '" --architecture ' + $env:ARCH + ' --scope machine --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --dependency-source winget --verbose-logs'
+          $log = Join-Path $env:RUNNER_TEMP 'winget-install'
+          $proc = Start-Process -FilePath $winget -ArgumentList $opts -PassThru -WindowStyle Hidden -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+          $ended = $proc.WaitForExit(100000)
+          Get-Content "$log.out","$log.err" -Tail 22
+          $vc = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
+          foreach ($arch in 'x64','x86') { Get-ItemProperty "$vc\$arch" -ErrorAction SilentlyContinue | Select-Object Version,Installed,Bld | Format-List }
+          Get-CimInstance Win32_Process | Where-Object Name -Match 'wfview|vc_redist|winget.exe|QtIFW' | Select-Object Name,ParentProcessId,ProcessId,CommandLine | Format-List
+          Get-Process | Where-Object ProcessName -Match 'wfview|vc_redist' | Select-Object ProcessName,MainWindowTitle | Format-List
+          $diag = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir'
+          Get-ChildItem $diag -Filter '*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Get-Content -Tail 70
+          if (!$ended) { throw 'WinGet install still running after 100 seconds' }
+          $result = $proc.ExitCode
           Write-Output "WinGet install exit code $result"
           if ($result -ne 0) { throw 'WinGet installation failed' }
           $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
