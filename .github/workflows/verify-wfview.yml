@@ -54,15 +54,27 @@ jobs:
           $opts = 'install --manifest "' + $folder.FullName + '" --architecture ' + $env:ARCH + ' --scope machine --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --dependency-source winget --verbose-logs'
           $log = Join-Path $env:RUNNER_TEMP 'winget-install'
           $proc = Start-Process -FilePath $winget -ArgumentList $opts -PassThru -WindowStyle Hidden -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
-          $ended = $proc.WaitForExit(100000)
+          $ended = $proc.WaitForExit(65000)
           Get-Content "$log.out","$log.err" -Tail 22
           $vc = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
           foreach ($arch in 'x64','x86') { Get-ItemProperty "$vc\$arch" -ErrorAction SilentlyContinue | Select-Object Version,Installed,Bld | Format-List }
           Get-CimInstance Win32_Process | Where-Object Name -Match 'wfview|vc_redist|winget.exe|QtIFW' | Select-Object Name,ParentProcessId,ProcessId,CommandLine | Format-List
           Get-Process | Where-Object ProcessName -Match 'wfview|vc_redist' | Select-Object ProcessName,MainWindowTitle | Format-List
+          $staged = Get-ChildItem "$env:TEMP\WinGet\Wfview.Wfview.3.0" -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($staged) {
+            Get-AuthenticodeSignature -FilePath $staged.FullName | Select-Object Status,StatusMessage
+            Get-Content -Path $staged.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Select-String '^ZoneId='
+          }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          Write-Output "Elevated test shell: $(([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          Get-Process | Where-Object { $_.MainWindowTitle -or $_.ProcessName -match 'consent|smartscreen|appinfo|attachment' } | Select-Object ProcessName,MainWindowTitle,SessionId | Format-Table -Wrap
+          Add-Type -AssemblyName UIAutomationClient
+          $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+          $windows = $desktop.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)
+          foreach ($window in $windows) { Write-Output "Window: $($window.Current.Name) / $($window.Current.ClassName)" }
           $diag = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir'
           Get-ChildItem $diag -Filter '*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Get-Content -Tail 70
-          if (!$ended) { throw 'WinGet install still running after 100 seconds' }
+          if (!$ended) { throw 'WinGet install still running after 65 seconds' }
           $result = $proc.ExitCode
           Write-Output "WinGet install exit code $result"
           if ($result -ne 0) { throw 'WinGet installation failed' }
@@ -71,3 +83,41 @@ jobs:
           $entry | Select-Object DisplayName,DisplayVersion,InstallLocation | Format-List
           if ($entry.DisplayVersion -ne '3.0') { throw 'Unexpected product registration' }
           if (!(Test-Path (Join-Path $entry.InstallLocation 'wfview.exe'))) { throw 'Missing executable' }
+  direct-control:
+    runs-on: windows-2025
+    timeout-minutes: 6
+    strategy:
+      matrix:
+        arch: [x64, x86]
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Test release asset with manifest switches
+        shell: pwsh
+        run: |
+          $asset = "wfview-windows-$env:ARCH-setup.exe"
+          $exe = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest "https://github.com/wf-group/wfview/releases/download/v3.0/$asset" -OutFile $exe
+          $hashes = @{x64='04CDBFCAF8729E181A0EED1FB84B85213FF8756404280113850AAA0AE828DC2A'; x86='03B1DE90C0CEE66353A0195A176B8EFD47201DAF4697C40403311B63ED55C1D0'}
+          if ((Get-FileHash $exe).Hash -ne $hashes[$env:ARCH]) { throw 'Release hash mismatch' }
+          $vc = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
+          foreach ($arch in 'x64','x86') {
+            Get-ItemProperty "$vc\$arch" -ErrorAction SilentlyContinue | Select-Object Version,Installed,Bld | Format-List
+          }
+          $prefix = Join-Path $env:RUNNER_TEMP "wfview-install"
+          $arguments = 'install --accept-messages --accept-licenses --confirm-command AllUsers=true'
+          $process = Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList $arguments -PassThru -RedirectStandardOutput "$prefix.out" -RedirectStandardError "$prefix.err"
+          $complete = $process.WaitForExit(200000)
+          Get-Content "$prefix.out","$prefix.err" -Tail 60 -ErrorAction SilentlyContinue
+          if (!$complete) {
+            Get-Process | Where-Object ProcessName -Match 'wfview|vc_redist' | Select-Object ProcessName,MainWindowTitle
+            throw 'Installer did not exit within 200 seconds'
+          }
+          Write-Output "Installer exit code $($process.ExitCode)"
+          if ($process.ExitCode -ne 0) { throw 'Installer returned a failure' }
+          $paths = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $entries = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object DisplayName -Like '*wfview*'
+          $entries | Select-Object DisplayName,DisplayVersion,InstallLocation,PSPath | Format-List
+          if (!$entries) { throw 'No wfview uninstall registration' }
+          $bins = @("$env:ProgramFiles\wfview\wfview.exe","${env:ProgramFiles(x86)}\wfview\wfview.exe")
+          if (!($bins | Where-Object { Test-Path -LiteralPath $_ })) { throw 'No installed wfview executable' }
