@@ -1,0 +1,50 @@
+name: Verify wfview 3.0 unattended installation
+on:
+  push:
+    branches: [verify/wfview-3]
+    paths: [.github/workflows/verify-wfview.yml]
+permissions: {}
+jobs:
+  install:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            sha256: 04CDBFCAF8729E181A0EED1FB84B85213FF8756404280113850AAA0AE828DC2A
+          - arch: x86
+            sha256: 03B1DE90C0CEE66353A0195A176B8EFD47201DAF4697C40403311B63ED55C1D0
+    env:
+      ARCH: ${{ matrix.arch }}
+      EXPECTED_HASH: ${{ matrix.sha256 }}
+    steps:
+      - name: Test release asset with manifest switches
+        shell: pwsh
+        run: |
+          $asset = "wfview-windows-$env:ARCH-setup.exe"
+          $exe = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest "https://github.com/wf-group/wfview/releases/download/v3.0/$asset" -OutFile $exe
+          if ((Get-FileHash $exe).Hash -ne $env:EXPECTED_HASH) { throw 'Release hash mismatch' }
+          $vc = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
+          foreach ($arch in 'x64','x86') {
+            Get-ItemProperty "$vc\$arch" -ErrorAction SilentlyContinue | Select-Object Version,Installed,Bld | Format-List
+          }
+          $prefix = Join-Path $env:RUNNER_TEMP "wfview-install"
+          $arguments = 'install --accept-messages --accept-licenses --confirm-command AllUsers=true'
+          $process = Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList $arguments -PassThru -RedirectStandardOutput "$prefix.out" -RedirectStandardError "$prefix.err"
+          $complete = $process.WaitForExit(200000)
+          Get-Content "$prefix.out","$prefix.err" -Tail 60 -ErrorAction SilentlyContinue
+          if (!$complete) {
+            Get-Process | Where-Object ProcessName -Match 'wfview|vc_redist' | Select-Object ProcessName,MainWindowTitle
+            throw 'Installer did not exit within 200 seconds'
+          }
+          Write-Output "Installer exit code $($process.ExitCode)"
+          if ($process.ExitCode -ne 0) { throw 'Installer returned a failure' }
+          $paths = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $entries = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object DisplayName -Like '*wfview*'
+          $entries | Select-Object DisplayName,DisplayVersion,InstallLocation,PSPath | Format-List
+          if (!$entries) { throw 'No wfview uninstall registration' }
+          $bins = @("$env:ProgramFiles\wfview\wfview.exe","${env:ProgramFiles(x86)}\wfview\wfview.exe")
+          if (!($bins | Where-Object { Test-Path -LiteralPath $_ })) { throw 'No installed wfview executable' }
