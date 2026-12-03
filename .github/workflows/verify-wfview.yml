@@ -3,7 +3,8 @@ on:
   push:
     branches: [verify/wfview-3]
     paths: [.github/workflows/verify-wfview.yml]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   install:
     runs-on: windows-2025
@@ -20,6 +21,11 @@ jobs:
       ARCH: ${{ matrix.arch }}
       EXPECTED_HASH: ${{ matrix.sha256 }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e180386f1f7cc653564be70c5efaab68e9ed25ff
+          sparse-checkout: manifests/w/Wfview/Wfview/3.0
+          persist-credentials: false
       - name: Install through WinGet using the submitted manifest
         shell: powershell
         run: |
@@ -40,11 +46,7 @@ jobs:
           Add-AppxPackage -Path $bundle -DependencyPath $deps.FullName -ForceApplicationShutdown
           $winget = Join-Path (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation 'winget.exe'
           & $winget --version
-          $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\wfview-manifest"
-          $base = 'https://raw.githubusercontent.com/CHX606/winget-pkgs/e180386f1f7cc653564be70c5efaab68e9ed25ff/manifests/w/Wfview/Wfview/3.0'
-          foreach ($name in 'Wfview.Wfview.yaml','Wfview.Wfview.installer.yaml','Wfview.Wfview.locale.en-US.yaml') {
-            Invoke-WebRequest "$base/$name" -UseBasicParsing -OutFile (Join-Path $folder $name)
-          }
+          $folder = Get-Item 'manifests/w/Wfview/Wfview/3.0'
           & $winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE -ne 0) { throw 'Local manifests could not be enabled' }
           & $winget validate --manifest $folder.FullName
